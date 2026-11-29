@@ -1,7 +1,7 @@
 
 -- ============================================
 -- EventHive Database Schema
--- Phase 03: Database Design
+-- Database Design
 -- ============================================
 
 -- 1. USERS TABLE
