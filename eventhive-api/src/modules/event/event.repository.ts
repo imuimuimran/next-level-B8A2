@@ -2,6 +2,8 @@ import pool from "../../config/db.js";
 
 import type { CreateEventInput, UpdateEventInput } from "./event.validation.js";
 
+import { AppError } from "../../utils/app-error.js";
+
 export interface EventRecord {
   id: number;
   title: string;
@@ -99,59 +101,159 @@ export const findEventById = async (
   return result.rows[0] ?? null;
 };
 
-// Update an event using only permitted fields
+// Update an event safely, including seat inventory
 export const updateEvent = async (
   id: number,
   eventData: UpdateEventInput
 ): Promise<EventRecord | null> => {
-  const allowedFields = [
-    "title",
-    "description",
-    "category",
-    "date",
-    "location",
-    "total_seats",
-    "price",
-  ] as const;
+  const client = await pool.connect();
 
-  const fields = Object.entries(eventData).filter(
-    ([key, value]) =>
-      allowedFields.includes(key as (typeof allowedFields)[number]) &&
-      value !== undefined
-  );
+  try {
+    await client.query("BEGIN");
 
-  if (fields.length === 0) {
-    return null;
+    // Lock the event row to prevent concurrent booking changes
+    const eventResult = await client.query<EventRecord>(
+      `SELECT *
+       FROM events
+       WHERE id = $1
+       FOR UPDATE`,
+      [id]
+    );
+
+    const existingEvent = eventResult.rows[0];
+
+    if (!existingEvent) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    let availableSeats = existingEvent.available_seats;
+
+    // Recalculate available seats only when total_seats is updated
+    if (eventData.total_seats !== undefined) {
+      const soldResult = await client.query<{ sold: string }>(
+        `SELECT COALESCE(SUM(tickets_booked), 0) AS sold
+         FROM bookings
+         WHERE event_id = $1
+         AND status = 'confirmed'`,
+        [id]
+      );
+
+      const soldTickets = Number(soldResult.rows[0].sold);
+
+      if (eventData.total_seats < soldTickets) {
+        throw new AppError(
+          400,
+          "Total seats cannot be less than confirmed tickets sold"
+        );
+      }
+
+      availableSeats = eventData.total_seats - soldTickets;
+    }
+
+    const allowedFields = [
+      "title",
+      "description",
+      "category",
+      "date",
+      "location",
+      "total_seats",
+      "price",
+    ] as const;
+
+    const fields = Object.entries(eventData).filter(
+      ([key, value]) =>
+        allowedFields.includes(key as (typeof allowedFields)[number]) &&
+        value !== undefined
+    );
+
+    const values: unknown[] = [];
+
+    const setClauses = fields.map(([key, value], index) => {
+      values.push(value);
+      return `${key} = $${index + 1}`;
+    });
+
+    if (eventData.total_seats !== undefined) {
+      values.push(availableSeats);
+      setClauses.push(`available_seats = $${values.length}`);
+    }
+
+    values.push(id);
+
+    const result = await client.query<EventRecord>(
+      `UPDATE events
+       SET ${setClauses.join(", ")}
+       WHERE id = $${values.length}
+       RETURNING *`,
+      values
+    );
+
+    await client.query("COMMIT");
+
+    return result.rows[0];
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
   }
-
-  const values: unknown[] = [];
-  const setClauses = fields.map(([key, value], index) => {
-    values.push(value);
-    return `${key} = $${index + 1}`;
-  });
-
-  values.push(id);
-
-  const result = await pool.query<EventRecord>(
-    `UPDATE events
-     SET ${setClauses.join(", ")}
-     WHERE id = $${values.length}
-     RETURNING *`,
-    values
-  );
-
-  return result.rows[0] ?? null;
 };
 
-// Delete an event
+// Delete an event only when it has no confirmed bookings
 export const deleteEvent = async (
   id: number
 ): Promise<boolean> => {
-  const result = await pool.query(
-    `DELETE FROM events
-     WHERE id = $1`,
-    [id]
-  );
+  const client = await pool.connect();
 
-  return (result.rowCount ?? 0) > 0;
+  try {
+    await client.query("BEGIN");
+
+    // Lock the event row
+    const eventResult = await client.query(
+      `SELECT id
+       FROM events
+       WHERE id = $1
+       FOR UPDATE`,
+      [id]
+    );
+
+    if (eventResult.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return false;
+    }
+
+    // Check for confirmed bookings
+    const bookingResult = await client.query(
+      `SELECT id
+       FROM bookings
+       WHERE event_id = $1
+       AND status = 'confirmed'
+       LIMIT 1`,
+      [id]
+    );
+
+    if ((bookingResult.rowCount ?? 0) > 0) {
+      throw new AppError(
+        400,
+        "Cannot delete an event with confirmed bookings"
+      );
+    }
+
+    // Cancelled bookings will be deleted by ON DELETE CASCADE
+    await client.query(
+      `DELETE FROM events
+       WHERE id = $1`,
+      [id]
+    );
+
+    await client.query("COMMIT");
+
+    return true;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 };
