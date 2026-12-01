@@ -2,6 +2,7 @@ import express from "express";
 import { AppError } from "./utils/app-error.js";
 import errorHandler from "./middleware/error.middleware.js";
 import authRouter from "./modules/auth/auth.route.js";
+import eventRouter from "./modules/event/event.route.js";
 
 const app = express();
 
@@ -10,6 +11,7 @@ app.use(express.json());
 
 // API routes
 app.use("/api/v1/auth", authRouter);
+app.use("/api/v1/events", eventRouter);
 
 // Handle unknown routes
 app.use((_req, _res, next) => {
