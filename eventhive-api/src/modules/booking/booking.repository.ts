@@ -90,8 +90,8 @@ export const createBooking = async (
        VALUES (
          $1,
          $2,
-         $3,
-         ($4::NUMERIC * $3)::NUMERIC(10, 2),
+         $3::INT,
+        ($4::NUMERIC * $3::INT)::NUMERIC(10, 2),
          'confirmed'
        )
        RETURNING *`,
